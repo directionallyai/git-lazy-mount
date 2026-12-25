@@ -80,6 +80,43 @@ impl AdminRepo {
         anchor: &Path,
         opts: &CloneOptions,
     ) -> Result<AdminRepo> {
+        Self::clone_inner(url, gitdir, worktree, anchor, opts, None)
+    }
+
+    /// Like [`AdminRepo::clone`], but `core.worktree` points at the empty scratch
+    /// directory `setup_worktree` (created here) until [`AdminRepo::finalize_worktree`]
+    /// is called. Use this when `worktree` is already a live FUSE mount whose
+    /// callbacks are blocked on this very setup: no setup `git` command may stat the
+    /// mount, or it would deadlock against the callback waiting for setup.
+    pub fn clone_staged(
+        url: &str,
+        gitdir: &Path,
+        worktree: &Path,
+        setup_worktree: &Path,
+        anchor: &Path,
+        opts: &CloneOptions,
+    ) -> Result<AdminRepo> {
+        std::fs::create_dir_all(setup_worktree)
+            .map_err(|e| Error::new(ErrorCode::Internal, format!("create setup worktree: {e}")))?;
+        let setup = absolute(setup_worktree)?;
+        Self::clone_inner(url, gitdir, worktree, anchor, opts, Some(&setup))
+    }
+
+    /// Point `core.worktree` at the real worktree (the mountpoint). Last step of a
+    /// staged setup.
+    pub fn finalize_worktree(&self) -> Result<()> {
+        self.store
+            .set_config("core.worktree", &self.worktree.to_string_lossy())
+    }
+
+    fn clone_inner(
+        url: &str,
+        gitdir: &Path,
+        worktree: &Path,
+        anchor: &Path,
+        opts: &CloneOptions,
+        setup_worktree: Option<&Path>,
+    ) -> Result<AdminRepo> {
         let gitdir = absolute(gitdir)?;
         let worktree = absolute(worktree)?;
 
@@ -116,7 +153,8 @@ impl AdminRepo {
         // Point the gitdir at the mountpoint as its worktree (stock Git then
         // resolves the repo via the synthetic `.git` gitfile + core.worktree).
         let store = GitStore::open(&gitdir)?;
-        store.set_config("core.worktree", &worktree.to_string_lossy())?;
+        let initial_wt = setup_worktree.unwrap_or(&worktree);
+        store.set_config("core.worktree", &initial_wt.to_string_lossy())?;
         store.set_config("core.bare", "false")?;
         // Index-format settings for a large working tree (set before `build_index`
         // so the index it writes already uses them): the compact v4 path-prefix
@@ -145,8 +183,10 @@ impl AdminRepo {
         // The anchor's own `.git` gitfile is discarded; the projection serves the
         // synthetic one. Do not depend on a temporary physical checkout.
         let _ = std::fs::remove_dir_all(anchor);
-        std::fs::create_dir_all(&worktree)
-            .map_err(|e| Error::new(ErrorCode::Internal, format!("create worktree: {e}")))?;
+        if setup_worktree.is_none() {
+            std::fs::create_dir_all(&worktree)
+                .map_err(|e| Error::new(ErrorCode::Internal, format!("create worktree: {e}")))?;
+        }
 
         Ok(AdminRepo {
             gitdir,

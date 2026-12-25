@@ -17,6 +17,8 @@ use fuser::{
 use glm_core::{Error, ErrorCode, Result};
 use glm_worktree::{Attr, ContentHandle, Kind, Projection};
 
+use crate::lazy::LazyProjection;
+
 use glm_fs_common::Pool;
 
 /// Attribute/entry cache lifetime handed to the kernel.
@@ -106,7 +108,7 @@ type DirListing = Arc<Vec<(u64, FileType, Vec<u8>)>>;
 /// listing stays responsive even when every object-IO thread is busy hydrating a
 /// blob — an `ls` never queues behind a slow `cat`.
 struct TransparentFs {
-    proj: Arc<Projection>,
+    proj: Arc<LazyProjection>,
     handles: Arc<Mutex<HashMap<u64, Handle>>>,
     /// Open-directory listings, keyed by the fh returned from `opendir`.
     dir_handles: Arc<Mutex<HashMap<u64, DirListing>>>,
@@ -116,7 +118,7 @@ struct TransparentFs {
 }
 
 impl TransparentFs {
-    fn new(proj: Arc<Projection>) -> TransparentFs {
+    fn new(proj: Arc<LazyProjection>) -> TransparentFs {
         TransparentFs {
             proj,
             handles: Arc::new(Mutex::new(HashMap::new())),
@@ -679,7 +681,12 @@ impl BackgroundMount {
 
 /// Mount `proj` at `mountpoint` and serve until unmounted (blocking).
 pub fn mount(proj: Arc<Projection>, mountpoint: &Path) -> Result<()> {
-    fuser::mount2(TransparentFs::new(proj), mountpoint, &mount_options()).map_err(|e| {
+    fuser::mount2(
+        TransparentFs::new(LazyProjection::ready_now(proj)),
+        mountpoint,
+        &mount_options(),
+    )
+    .map_err(|e| {
         Error::new(
             ErrorCode::FilesystemBackendUnavailable,
             format!("fuse mount at {} failed: {e}", mountpoint.display()),
@@ -688,16 +695,31 @@ pub fn mount(proj: Arc<Projection>, mountpoint: &Path) -> Result<()> {
     })
 }
 
+/// Mount before the projection exists and serve until unmounted (blocking).
+/// Callbacks wait on `lazy` until the setup thread calls `ready` or `fail`.
+pub fn mount_lazy(lazy: Arc<LazyProjection>, mountpoint: &Path) -> Result<()> {
+    fuser::mount2(TransparentFs::new(lazy), mountpoint, &mount_options()).map_err(|e| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("mount {}: {e}", mountpoint.display()),
+        )
+    })
+}
+
 /// Mount `proj` on a background thread, returning immediately.
 pub fn spawn_mount(proj: Arc<Projection>, mountpoint: &Path) -> Result<BackgroundMount> {
-    let session = fuser::spawn_mount2(TransparentFs::new(proj), mountpoint, &mount_options())
-        .map_err(|e| {
-            Error::new(
-                ErrorCode::FilesystemBackendUnavailable,
-                format!("fuse mount at {} failed: {e}", mountpoint.display()),
-            )
-            .with_source(e)
-        })?;
+    let session = fuser::spawn_mount2(
+        TransparentFs::new(LazyProjection::ready_now(proj)),
+        mountpoint,
+        &mount_options(),
+    )
+    .map_err(|e| {
+        Error::new(
+            ErrorCode::FilesystemBackendUnavailable,
+            format!("fuse mount at {} failed: {e}", mountpoint.display()),
+        )
+        .with_source(e)
+    })?;
     Ok(BackgroundMount { session })
 }
 

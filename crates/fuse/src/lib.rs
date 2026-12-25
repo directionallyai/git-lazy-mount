@@ -24,7 +24,11 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "fuse")]
+mod lazy;
+#[cfg(feature = "fuse")]
 mod mount;
 
 #[cfg(feature = "fuse")]
-pub use mount::{mount, spawn_mount, BackgroundMount};
+pub use lazy::{InitState, LazyProjection};
+#[cfg(feature = "fuse")]
+pub use mount::{mount, mount_lazy, spawn_mount, BackgroundMount};

@@ -57,6 +57,12 @@ struct Cli {
     /// cheaper, but it can add tens of seconds to mount startup on large repos.
     #[arg(long)]
     warm_status: bool,
+    /// Block until the clone, index build and FSMonitor seeding are finished and
+    /// the health checks pass (the original synchronous behaviour). Without this
+    /// the command returns as soon as the mount is up; the first access to the
+    /// tree then waits for setup, and `git lazy-mount status` reports progress.
+    #[arg(long)]
+    wait: bool,
 }
 
 #[derive(Subcommand)]
@@ -74,6 +80,14 @@ enum Verb {
         #[arg(long)]
         json: bool,
     },
+    /// Show whether a lazy mount has finished initializing.
+    Status {
+        /// The mountpoint.
+        path: PathBuf,
+        /// Block until setup finished or failed (exit non-zero on failure).
+        #[arg(long)]
+        wait: bool,
+    },
     /// Serve a mount in the foreground. Internal — spawned by the mount flow to
     /// hold the kernel mount after the parent command returns.
     #[command(name = "__serve", hide = true)]
@@ -86,6 +100,19 @@ enum Verb {
         cache: PathBuf,
         #[arg(long)]
         overlay: PathBuf,
+        /// Present on the lazy path: the serve child performs the clone itself.
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        depth: Option<u32>,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long)]
+        allow_full_object_clone: bool,
+        #[arg(long)]
+        warm_status: bool,
     },
 }
 
@@ -100,12 +127,37 @@ fn main() -> ExitCode {
         },
         Some(Verb::Unmount { path }) => cmd_unmount(&path),
         Some(Verb::Doctor { path, json }) => cmd_doctor(&path, json),
+        Some(Verb::Status { path, wait }) => cmd_status(&path, wait),
         Some(Verb::Serve {
             gitdir,
             mountpoint,
             cache,
             overlay,
-        }) => cmd_serve(&gitdir, &mountpoint, &cache, &overlay),
+            url,
+            branch,
+            depth,
+            filter,
+            allow_full_object_clone,
+            warm_status,
+        }) => match url {
+            None => cmd_serve(&gitdir, &mountpoint, &cache, &overlay),
+            Some(url) => cmd_serve_lazy(
+                LazyInit {
+                    url,
+                    opts: glm_git_repo::CloneOptions {
+                        branch,
+                        depth,
+                        filter: filter.or_else(|| Some("tree:0".into())),
+                        allow_full_object_clone,
+                    },
+                    warm_status,
+                },
+                &gitdir,
+                &mountpoint,
+                &cache,
+                &overlay,
+            ),
+        },
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -155,6 +207,10 @@ fn cmd_mount(cli: &Cli, url: &str, path: &Path) -> R {
     let (gitdir, cache, overlay, anchor) = workspace_paths(path);
     if let Some(parent) = gitdir.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create workspace dir: {e}"))?;
+    }
+
+    if !cli.wait {
+        return mount_lazy_start(cli, url, &gitdir, path, &cache, &overlay);
     }
 
     // Clone + build the real index (no checkout, no blob fetches). The default
@@ -680,5 +736,279 @@ mod tests {
         std::fs::write(&commit_msg, "#!/bin/sh\necho custom\n").unwrap();
         let err = install_commit_acceleration_hooks(&gitdir).unwrap_err();
         assert!(err.contains("already exists and is not managed"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy return: mount first, initialize in the background.
+// ---------------------------------------------------------------------------
+
+/// Everything the serve child needs to do the clone itself.
+struct LazyInit {
+    url: String,
+    opts: glm_git_repo::CloneOptions,
+    warm_status: bool,
+}
+
+/// `<workspace>/status`: one line, `initializing: <phase>`, `ready`, or
+/// `failed: <reason>`. Lives outside the mount so it can be read while the mount
+/// is still waiting on setup.
+fn status_path(gitdir: &Path) -> PathBuf {
+    gitdir
+        .parent()
+        .map(|p| p.join("status"))
+        .unwrap_or_else(|| PathBuf::from("status"))
+}
+
+fn write_status(gitdir: &Path, line: &str) {
+    let p = status_path(gitdir);
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, format!("{line}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
+}
+
+fn read_status(gitdir: &Path) -> Option<String> {
+    std::fs::read_to_string(status_path(gitdir))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// True when `mountpoint` is a mount point. Reads `/proc/self/mountinfo` instead
+/// of `stat`ing the mountpoint: a `stat` on a lazy mount would itself wait for
+/// setup.
+fn is_mounted(mountpoint: &Path) -> bool {
+    let want = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    info.lines().any(|l| {
+        l.split(' ')
+            .nth(4)
+            .map(|p| PathBuf::from(p.replace("\\040", " ")) == want)
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(feature = "fuse")]
+fn mount_lazy_start(
+    cli: &Cli,
+    url: &str,
+    gitdir: &Path,
+    mountpoint: &Path,
+    cache: &Path,
+    overlay: &Path,
+) -> R {
+    write_status(gitdir, "initializing: starting");
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("__serve")
+        .arg("--gitdir")
+        .arg(gitdir)
+        .arg("--mountpoint")
+        .arg(mountpoint)
+        .arg("--cache")
+        .arg(cache)
+        .arg("--overlay")
+        .arg(overlay)
+        .arg("--url")
+        .arg(url);
+    if let Some(b) = &cli.branch {
+        cmd.arg("--branch").arg(b);
+    }
+    if let Some(d) = cli.depth {
+        cmd.arg("--depth").arg(d.to_string());
+    }
+    if let Some(f) = &cli.filter {
+        cmd.arg("--filter").arg(f);
+    }
+    if cli.allow_full_object_clone {
+        cmd.arg("--allow-full-object-clone");
+    }
+    if cli.warm_status {
+        cmd.arg("--warm-status");
+    }
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn serve: {e}"))?;
+
+    for _ in 0..1000 {
+        if is_mounted(mountpoint) {
+            println!(
+                "Mounted {} at {} (setup continues in the background; \
+                 `git lazy-mount status {}` shows progress, first access waits for it).",
+                url,
+                mountpoint.display(),
+                mountpoint.display()
+            );
+            return Ok(());
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            let why = read_status(gitdir).unwrap_or_default();
+            return Err(format!("mount process exited ({st}) {why}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err("mount did not come up".into())
+}
+
+#[cfg(not(feature = "fuse"))]
+fn mount_lazy_start(_: &Cli, _: &str, _: &Path, _: &Path, _: &Path, _: &Path) -> R {
+    Err("this build has no FUSE mount support (rebuild with --features fuse on Linux)".into())
+}
+
+/// The serve child on the lazy path: bring the kernel mount up immediately, run
+/// setup on a thread, release the waiting callbacks when it finishes.
+#[cfg(feature = "fuse")]
+fn cmd_serve_lazy(
+    init: LazyInit,
+    gitdir: &Path,
+    mountpoint: &Path,
+    cache: &Path,
+    overlay: &Path,
+) -> R {
+    let lazy = glm_fuse::LazyProjection::new();
+    let worker = {
+        let lazy = lazy.clone();
+        let (gitdir, mountpoint, cache, overlay) = (
+            gitdir.to_path_buf(),
+            mountpoint.to_path_buf(),
+            cache.to_path_buf(),
+            overlay.to_path_buf(),
+        );
+        std::thread::spawn(move || {
+            match lazy_setup(&init, &lazy, &gitdir, &mountpoint, &cache, &overlay) {
+                Ok(()) => write_status(&gitdir, "ready"),
+                Err(e) => {
+                    write_status(&gitdir, &format!("failed: {e}"));
+                    lazy.fail(e);
+                }
+            }
+        })
+    };
+    // Blocks until unmounted.
+    let r = glm_fuse::mount_lazy(lazy, mountpoint).map_err(|e| format!("mount: {e}"));
+    drop(worker);
+    r
+}
+
+#[cfg(not(feature = "fuse"))]
+fn cmd_serve_lazy(_: LazyInit, _: &Path, _: &Path, _: &Path, _: &Path) -> R {
+    Err("no FUSE mount support compiled in".into())
+}
+
+/// Clone, index, seed, then publish the projection. No step here may touch the
+/// mountpoint (callbacks are blocked on us): `core.worktree` points at a scratch
+/// directory until the last step.
+#[cfg(feature = "fuse")]
+fn lazy_setup(
+    init: &LazyInit,
+    lazy: &std::sync::Arc<glm_fuse::LazyProjection>,
+    gitdir: &Path,
+    mountpoint: &Path,
+    cache: &Path,
+    overlay: &Path,
+) -> R {
+    let phase = |p: &str| {
+        lazy.set_phase(p);
+        write_status(gitdir, &format!("initializing: {p}"));
+    };
+    let base = gitdir.parent().ok_or("workspace has no parent dir")?;
+    let anchor = base.join("anchor");
+    let scratch = base.join("setup-worktree");
+
+    phase("cloning");
+    let repo = glm_git_repo::AdminRepo::clone_staged(
+        &init.url, gitdir, mountpoint, &scratch, &anchor, &init.opts,
+    )
+    .map_err(|e| format!("clone: {e}"))?;
+
+    phase("building index");
+    repo.build_index()
+        .map_err(|e| format!("build index: {e}"))?;
+
+    phase("seeding fsmonitor");
+    if configure_fsmonitor(gitdir) {
+        seed_first_status(gitdir, &repo);
+        if let Err(e) = install_commit_acceleration_hooks(gitdir) {
+            eprintln!("git-lazy-mount: commit acceleration hooks skipped ({e})");
+        }
+    }
+
+    // `Projection::open` runs git against the repo, so it must happen while
+    // `core.worktree` still points at the scratch dir: with it pointing at the
+    // mountpoint, git stats the mount, whose callbacks are waiting on us.
+    phase("opening projection");
+    let journal = glm_worktree::journal::ChangeJournal::open(
+        glm_worktree::journal::journal_dir(gitdir),
+        glm_worktree::journal::workspace_id(gitdir),
+        1,
+        0,
+    )
+    .map_err(|e| format!("journal: {e}"))?;
+    let proj = std::sync::Arc::new(
+        glm_worktree::Projection::open(repo, cache.to_path_buf(), overlay.to_path_buf())
+            .map_err(|e| format!("projection: {e}"))?
+            .with_journal(journal),
+    );
+
+    // Last step before release: point git at the real worktree.
+    phase("finalizing");
+    let mp = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
+    let st = Command::new("git")
+        .arg("--git-dir")
+        .arg(gitdir)
+        .args(["config", "core.worktree"])
+        .arg(&mp)
+        .status()
+        .map_err(|e| format!("git config core.worktree: {e}"))?;
+    if !st.success() {
+        return Err("git config core.worktree failed".into());
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    lazy.ready(proj);
+
+    // Now that callbacks are released, the original health checks can run
+    // against the live mount (they exercise the deadlock invariants).
+    let top = git_stdout(mountpoint, &["rev-parse", "--show-toplevel"])?;
+    let want = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
+    if Path::new(&top).canonicalize().ok() != Some(want) {
+        return Err(format!("health check failed: show-toplevel = {top}"));
+    }
+    if git_stdout(mountpoint, &["rev-parse", "--is-inside-work-tree"])? != "true" {
+        return Err("health check failed: not inside work tree".into());
+    }
+    if init.warm_status {
+        establish_untracked_cache(mountpoint);
+    }
+    Ok(())
+}
+
+fn cmd_status(path: &Path, wait: bool) -> R {
+    let (gitdir, ..) = workspace_paths(path);
+    let start = std::time::Instant::now();
+    loop {
+        let st = read_status(&gitdir).ok_or_else(|| {
+            format!(
+                "{} is not a git-lazy-mount (no status file)",
+                path.display()
+            )
+        })?;
+        let done = !st.starts_with("initializing");
+        if done || !wait {
+            println!("{st}");
+            return if st.starts_with("failed") {
+                Err("setup failed".into())
+            } else {
+                Ok(())
+            };
+        }
+        if start.elapsed() > std::time::Duration::from_secs(900) {
+            return Err(format!("timed out waiting; last status: {st}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
