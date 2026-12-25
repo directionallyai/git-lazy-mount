@@ -220,3 +220,31 @@ transactional cleanup.
   [`fsmonitor.md`](fsmonitor.md).
 - **INV-S3.** Health checks run real `git` inside the live mount, so a deadlock
   regression (cycle 1 or 2) surfaces at mount time, not only under load.
+
+---
+
+## 3. Lazy return (fork change: `directionallyai/git-lazy-mount`, branch `lazy-return`)
+
+By default the mount command now returns as soon as the kernel mount is up (about
+10 ms) instead of after phases 2-4 above. `--wait` restores the synchronous flow.
+
+- The parent spawns `__serve --url …`. The serve child mounts immediately with a
+  `LazyProjection` (crates/fuse/src/lazy.rs) in the `Initializing` state and runs
+  clone, `read-tree`, FSMonitor seeding and projection open on a setup thread.
+- **INV-L1, waiting happens only on pool threads.** Every callback that needs the
+  projection blocks on the latch *inside* its worker-pool closure, never on the
+  dispatch loop (INV-D7). `forget`, `readahead_on_open` and `prefetch_siblings` never
+  block. A stuck setup fails a callback with `EIO` after 15 minutes.
+- **INV-L2, setup never touches the mountpoint.** Callbacks are waiting on setup, so a
+  setup `git` that stat'd the mount would deadlock. `AdminRepo::clone_staged` points
+  `core.worktree` at an empty scratch directory; `Projection::open` (which runs git)
+  happens before the switch; the switch to the mountpoint is the last step before the
+  latch is released. (Measured failure when this order was wrong: `git rev-parse` in
+  `Projection::open` blocked forever in `request_wait_answer`.)
+- **Status.** `<workspace>/status` holds `initializing: <phase>`, `ready`, or
+  `failed: <reason>`, outside the mount. `git lazy-mount status <path> [--wait]` reads
+  it (`--wait` exits non-zero on failure). After a failure the mount stays up and
+  callbacks return `EIO`; run `unmount`.
+- The parent detects the mount from `/proc/self/mountinfo`, not `stat`, because a `stat`
+  of the mountpoint would itself wait for setup. The health checks now run on the
+  setup thread after release, and a failure is recorded in the status file.
