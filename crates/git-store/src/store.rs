@@ -427,6 +427,187 @@ impl GitStore {
             .map_err(|e| Error::new(ErrorCode::Internal, format!("bad cat-file -s output: {e}")))
     }
 
+    /// Sizes of many locally-present objects from one `cat-file --batch-check`.
+    /// `GIT_NO_LAZY_FETCH=1`: stops at the first object that is not local (git
+    /// exits on a missing promisor object) and returns what it got before that.
+    pub fn object_sizes_batch(&self, oids: &[ObjectId]) -> Result<Vec<(ObjectId, u64)>> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::Stdio;
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cmd = self.git(true);
+        cmd.args(["cat-file", "--batch-check"]);
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::null());
+        crate::proc::harden_fds(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::new(ErrorCode::Internal, format!("spawn cat-file: {e}")))?;
+        let mut input = String::with_capacity(oids.len() * 41);
+        for o in oids {
+            input.push_str(&o.to_hex());
+            input.push('\n');
+        }
+        let mut stdin = child.stdin.take();
+        let writer = std::thread::spawn(move || {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(input.as_bytes());
+            }
+        });
+        let out = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut got = Vec::with_capacity(oids.len());
+        for (oid, line) in oids.iter().zip(out.lines()) {
+            let Ok(line) = line else { break };
+            // "<oid> <type> <size>" or "<oid> missing"
+            let size = line.split_whitespace().nth(2).and_then(|x| x.parse().ok());
+            match size {
+                Some(sz) => got.push((oid.clone(), sz)),
+                None => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = writer.join();
+        Ok(got)
+    }
+
+    /// Stream many blobs through **one** `git cat-file --batch` process.
+    ///
+    /// Calls `sink(oid, size, reader)` for each blob that is present locally, in
+    /// order; `reader` yields exactly `size` bytes and the sink need not drain it.
+    /// Runs with `GIT_NO_LAZY_FETCH=1`: a missing promisor object makes git exit, so
+    /// this stops there and returns how many blobs were delivered — the caller
+    /// falls back to per-blob `blob_to_file` for the rest. One process for N blobs
+    /// instead of N process trees is the point (process spawns are expensive on
+    /// emulated guests).
+    pub fn read_blobs_batch(
+        &self,
+        oids: &[ObjectId],
+        mut sink: impl FnMut(&ObjectId, u64, &mut dyn std::io::Read) -> Result<()>,
+    ) -> Result<usize> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::Stdio;
+        if oids.is_empty() {
+            return Ok(0);
+        }
+        let mut cmd = self.git(true);
+        cmd.args(["cat-file", "--batch"]);
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::null());
+        crate::proc::harden_fds(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::new(ErrorCode::Internal, format!("spawn cat-file: {e}")))?;
+        let mut input = String::with_capacity(oids.len() * 41);
+        for o in oids {
+            input.push_str(&o.to_hex());
+            input.push('\n');
+        }
+        let mut stdin = child.stdin.take();
+        let writer = std::thread::spawn(move || {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(input.as_bytes());
+            }
+        });
+        let mut out = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut done = 0usize;
+        let mut result = Ok(());
+        for oid in oids {
+            let mut header = String::new();
+            match out.read_line(&mut header) {
+                Ok(0) | Err(_) => break, // git exited (missing promisor object)
+                Ok(_) => {}
+            }
+            let mut it = header.split_whitespace();
+            let (_, kind, size) = (it.next(), it.next(), it.next());
+            let (Some(kind), Some(size)) = (kind, size.and_then(|s| s.parse::<u64>().ok())) else {
+                break; // "<oid> missing": nothing follows for this one
+            };
+            let mut body = (&mut out).take(size);
+            if kind == "blob" {
+                if let Err(e) = sink(oid, size, &mut body) {
+                    result = Err(e);
+                    break;
+                }
+            }
+            // Drain whatever the sink left, plus the trailing newline.
+            if std::io::copy(&mut body, &mut std::io::sink()).is_err() {
+                break;
+            }
+            let mut nl = [0u8; 1];
+            if out.read_exact(&mut nl).is_err() {
+                break;
+            }
+            done += 1;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = writer.join();
+        result.map(|()| done)
+    }
+
+    /// Fetch many promisor objects in **one** `git fetch --stdin` round trip.
+    ///
+    /// Hydrating blobs one `cat-file` at a time costs a process tree and a network
+    /// round trip per blob; this pays that once for the whole set. Objects already
+    /// present are cheap no-ops for the server. Best-effort by design: callers fall
+    /// back to per-blob `blob_to_file` (which fetches lazily) for whatever this
+    /// missed. Runs in its own process with hardened fds like every other child.
+    pub fn prefetch_blobs(&self, oids: &[ObjectId]) -> Result<()> {
+        use std::io::Write;
+        use std::process::Stdio;
+        if oids.is_empty() {
+            return Ok(());
+        }
+        let mut cmd = self.git(false);
+        cmd.args([
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "origin",
+            "--stdin",
+        ]);
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::piped());
+        crate::proc::harden_fds(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::new(ErrorCode::Internal, format!("spawn fetch: {e}")))?;
+        let mut input = String::with_capacity(oids.len() * 41);
+        for o in oids {
+            input.push_str(&o.to_hex());
+            input.push('\n');
+        }
+        // Write from a thread so a full stderr pipe can never deadlock us.
+        let mut stdin = child.stdin.take();
+        let writer = std::thread::spawn(move || {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(input.as_bytes());
+            }
+        });
+        let out = child
+            .wait_with_output()
+            .map_err(|e| Error::new(ErrorCode::Internal, format!("fetch wait: {e}")))?;
+        let _ = writer.join();
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(Error::new(
+                ErrorCode::Internal,
+                format!("batch fetch failed: {}", err.trim()),
+            ));
+        }
+        Ok(())
+    }
+
     /// Stream a blob's raw bytes directly to `dst` via `cat-file blob` — git
     /// writes the content to the file; it is **never** buffered in this process
     ///. Faults the object in when `allow_fetch` is set.

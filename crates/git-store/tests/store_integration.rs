@@ -424,3 +424,61 @@ fn batch_session_serves_local_and_reports_missing() {
     assert_eq!(bytes, b"content\n");
     assert!(session.is_alive());
 }
+
+/// `read_blobs_batch` streams many blobs through one process, in order, hands the
+/// sink exactly `size` bytes even if it reads nothing, and stops (reporting how
+/// many it delivered) at the first object that is not there.
+#[test]
+fn read_blobs_batch_streams_blobs_and_stops_at_a_missing_object() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = GitStore::init_bare(tmp.path().join("git"), None).unwrap();
+    let write_blob = |data: &[u8]| -> ObjectId {
+        let mut c = Command::new("git")
+            .arg("--git-dir")
+            .arg(tmp.path().join("git"))
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(data).unwrap();
+        let out = c.wait_with_output().unwrap();
+        ObjectId::parse_hex(
+            ObjectFormat::Sha1,
+            String::from_utf8(out.stdout).unwrap().trim(),
+        )
+        .unwrap()
+    };
+    let a = write_blob(b"alpha\n");
+    let b = write_blob(&vec![b'x'; 100_000]);
+    let c = write_blob(b"");
+    let missing = ObjectId::parse_hex(ObjectFormat::Sha1, &"ab".repeat(20)).unwrap();
+    let after = write_blob(b"after\n");
+
+    let mut got: Vec<(String, u64, usize)> = Vec::new();
+    let n = store
+        .read_blobs_batch(
+            &[a.clone(), b.clone(), c.clone(), missing, after],
+            |oid, size, r| {
+                // Read the first blob fully, ignore the second, read the empty third.
+                let mut buf = Vec::new();
+                if oid == &a || oid == &c {
+                    r.read_to_end(&mut buf).unwrap();
+                }
+                got.push((oid.to_hex(), size, buf.len()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(n, 3, "stops at the missing object");
+    assert_eq!(got.len(), 3);
+    assert_eq!((got[0].1, got[0].2), (6, 6));
+    assert_eq!(
+        (got[1].1, got[1].2),
+        (100_000, 0),
+        "unread body is skipped, stream stays aligned"
+    );
+    assert_eq!((got[2].1, got[2].2), (0, 0));
+}

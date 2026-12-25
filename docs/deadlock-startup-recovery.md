@@ -248,3 +248,25 @@ By default the mount command now returns as soon as the kernel mount is up (abou
 - The parent detects the mount from `/proc/self/mountinfo`, not `stat`, because a `stat`
   of the mountpoint would itself wait for setup. The health checks now run on the
   setup thread after release, and a failure is recorded in the status file.
+
+### 3.1 Batched hydration (same branch)
+
+First reads used to cost one lazy fetch (a process tree plus a network round trip)
+per file, twice over: once for the size `getattr` needs, once for the content.
+- `GitStore::prefetch_blobs` is one `git fetch --stdin`; `read_blobs_batch` and
+  `object_sizes_batch` stream blobs and sizes through one `cat-file --batch` /
+  `--batch-check` process (`GIT_NO_LAZY_FETCH=1`: a missing promisor object makes
+  git exit, so they return what they got and callers fall back per blob).
+- `Projection::batch_subtree` fetches every non-binary blob under a directory (at
+  most `BATCH_SUBTREE_CAP` = 128, the directory's own files first) in one fetch and
+  fills the size cache from one local pass. It is single-flight per directory, and
+  both the sibling size warmer and the content read-ahead go through it, so the
+  second trigger waits for the first batch instead of racing it with per-blob
+  faults. Sizes only: a stat walk still writes no content to the cache (upstream
+  test `stat_walk_and_readdir_warm_no_content`); the open-triggered read-ahead
+  publishes content through one `cat-file --batch` process.
+- `PREFETCH_DIR_THRESHOLD` went from 4 to 2 stats. A single stat still faults only
+  itself (`single_stat_does_not_arm_prefetch`).
+- Cost: the speculative download is whole blobs (git cannot size a blob without it on
+  a `blob:none` clone), bounded by the cap. A server that advertised protocol v2
+  `object-info` would let the size half skip the download entirely.

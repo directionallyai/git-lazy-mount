@@ -44,9 +44,16 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const PREFETCH_THREADS: usize = 8;
 /// Stats observed in one directory before its sibling prefetch is armed. Keeps an
 /// isolated `cat`/`stat` of a single file from faulting the whole directory,
-/// while a real stat-walk (`git add -A`, the untracked scan) crosses it quickly.
-const PREFETCH_DIR_THRESHOLD: u32 = 4;
+/// while a real stat-walk (`git add -A`, the untracked scan) or a multi-file read
+/// crosses it quickly. (Fork: lowered from 4 to 2 now that the prefetch is one
+/// batched fetch instead of one fault per file.)
+const PREFETCH_DIR_THRESHOLD: u32 = 2;
 /// Cap on siblings warmed per directory, bounding the speculative fetch.
+/// Most blobs one subtree batch fetches (speculative whole-blob download, since
+/// git cannot size a blob without it on a `blob:none` clone). The starting
+/// directory's own files are always collected before its descendants.
+const BATCH_SUBTREE_CAP: usize = 128;
+
 const PREFETCH_DIR_CAP: usize = 512;
 /// Total bytes the speculative prefetch may fault over a mount's life. `git
 /// add -A`/`status` walk the *whole* tree, so without this every directory would
@@ -187,6 +194,9 @@ pub struct Projection {
     size_faults: AtomicU64,
     /// Directories whose sibling sizes have already been prefetched (arm once).
     prefetched_dirs: Mutex<HashSet<RepoPath>>,
+    /// Directories already covered by a subtree batch fetch (single-flight: the
+    /// flag flips under the per-directory mutex, which waiters block on).
+    batched_dirs: Mutex<HashMap<RepoPath, Arc<Mutex<bool>>>>,
     /// Per-directory stat counter; the prefetch arms once it crosses
     /// `PREFETCH_DIR_THRESHOLD` (evidence of a stat-walk, not a one-off stat).
     dir_stat_counts: Mutex<HashMap<RepoPath, u32>>,
@@ -298,6 +308,7 @@ impl Projection {
             size_cache: Mutex::new(HashMap::new()),
             size_faults: AtomicU64::new(0),
             prefetched_dirs: Mutex::new(HashSet::new()),
+            batched_dirs: Mutex::new(HashMap::new()),
             dir_stat_counts: Mutex::new(HashMap::new()),
             prefetch_pool: Pool::new(PREFETCH_THREADS),
             prefetch_bytes: AtomicU64::new(0),
@@ -610,7 +621,108 @@ impl Projection {
     /// Read `parent`'s baseline tree (already local — no fetch) and fan out a
     /// bounded, deduplicated parallel size-fault for each sibling blob not yet
     /// cached. Best-effort: every job ignores its error.
+    /// Fetch every baseline blob under `dir` (recursively, at most
+    /// `BATCH_SUBTREE_CAP`) in ONE `git fetch --stdin`, then fill `size_cache` for
+    /// all of them from one local `cat-file --batch-check`.
+    ///
+    /// Each `git fetch` costs a process tree plus a network round trip (hundreds of
+    /// ms on an emulated guest), and a per-directory batch pays that once per
+    /// directory; one batch for the subtree pays it once per walk. Both the sibling
+    /// size warmer and the content read-ahead go through here, **single-flight per
+    /// directory**: the second trigger waits for the first batch instead of racing
+    /// it with per-blob faults. Binary/media/archive names are skipped (they are
+    /// the big ones, and the speculative download is whole blobs: git cannot report
+    /// a size without the blob on a `blob:none` clone). Best-effort: on any failure
+    /// the callers fall back to per-blob faults. Each size filled here counts as one
+    /// size-fault, as the per-blob path would have counted it.
+    fn batch_subtree(&self, dir: &RepoPath) {
+        let flight = {
+            let mut m = self
+                .batched_dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(m.entry(dir.clone()).or_default())
+        };
+        let mut done = flight.lock().unwrap_or_else(PoisonError::into_inner);
+        if *done {
+            return;
+        }
+        *done = true; // never retry a directory, even after a failure
+        let Ok(Some(Resolved::Dir {
+            baseline_tree: Some(root),
+        })) = self.resolve(dir)
+        else {
+            return;
+        };
+        let mut targets: Vec<ObjectId> = Vec::new();
+        let mut visited: Vec<RepoPath> = vec![dir.clone()];
+        let mut stack: Vec<(RepoPath, ObjectId)> = vec![(dir.clone(), root)];
+        while let Some((path, tree)) = stack.pop() {
+            if targets.len() >= BATCH_SUBTREE_CAP {
+                break;
+            }
+            let Ok(obj) = self.repo.store().read_tree(&tree, false) else {
+                continue;
+            };
+            for e in obj.entries {
+                let Ok(child) = path.join(&e.name) else {
+                    continue;
+                };
+                match e.mode {
+                    GitMode::Tree => {
+                        visited.push(child.clone());
+                        stack.push((child, e.object_id));
+                    }
+                    GitMode::Regular | GitMode::Executable | GitMode::Symlink => {
+                        if targets.len() >= BATCH_SUBTREE_CAP
+                            || Self::content_priority(&e.name).is_none()
+                            || self.overlay.lookup(&child).is_some()
+                            || self
+                                .size_cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .contains_key(&e.object_id)
+                        {
+                            continue;
+                        }
+                        targets.push(e.object_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Subdirectories are covered by this batch: their own triggers are no-ops.
+        {
+            let mut m = self
+                .batched_dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for p in visited.into_iter().skip(1) {
+                *m.entry(p)
+                    .or_default()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = true;
+            }
+        }
+        if targets.len() < 2 || self.repo.store().prefetch_blobs(&targets).is_err() {
+            return;
+        }
+        if let Ok(sizes) = self.repo.store().object_sizes_batch(&targets) {
+            let mut cache = self
+                .size_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (oid, sz) in sizes {
+                if cache.insert(oid, sz).is_none() {
+                    self.size_faults.fetch_add(1, Ordering::Relaxed);
+                    self.prefetch_bytes.fetch_add(sz, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     fn warm_dir_siblings(self: &Arc<Self>, parent: &RepoPath) {
+        self.batch_subtree(parent);
         let tree = match self.resolve(parent) {
             Ok(Some(Resolved::Dir {
                 baseline_tree: Some(t),
@@ -620,9 +732,9 @@ impl Projection {
         let Ok(obj) = self.repo.store().read_tree(&tree, false) else {
             return;
         };
-        let mut n = 0usize;
+        let mut targets: Vec<ObjectId> = Vec::new();
         for e in obj.entries {
-            if n >= PREFETCH_DIR_CAP
+            if targets.len() >= PREFETCH_DIR_CAP
                 || self.prefetch_bytes.load(Ordering::Relaxed) >= PREFETCH_BYTE_BUDGET
             {
                 break;
@@ -647,7 +759,12 @@ impl Projection {
             {
                 continue;
             }
-            n += 1;
+            targets.push(oid);
+        }
+        let covered: HashSet<ObjectId> = HashSet::new();
+        // Whatever the subtree batch did not cover (binary/media types, a failed
+        // fetch) is faulted per blob in parallel, exactly as before.
+        for oid in targets.into_iter().filter(|o| !covered.contains(o)) {
             let weak = Arc::downgrade(self);
             self.prefetch_pool.spawn(move || {
                 let Some(me) = weak.upgrade() else { return };
@@ -753,31 +870,55 @@ impl Projection {
             eligible.push((tier, oid, child));
         }
         eligible.sort_by_key(|(tier, _, _)| *tier);
-        for (_, oid, child) in eligible.into_iter().take(HYDRATE_DIR_CAP) {
-            if self.hydrate_bytes.load(Ordering::Relaxed) >= HYDRATE_BYTE_BUDGET {
-                break;
-            }
-            let weak = Arc::downgrade(self);
-            self.hydrate_pool.spawn(move || {
-                let Some(me) = weak.upgrade() else { return };
-                // Re-check the budget at run time: the enqueue-time check lags the
-                // in-flight faults, so this caps overshoot to the concurrent batch.
-                if me.hydrate_bytes.load(Ordering::Relaxed) >= HYDRATE_BYTE_BUDGET {
-                    return;
-                }
-                // Re-check the overlay: the path may have been written while queued.
-                // Harmless if missed — the cache is oid-keyed, so warming a stale
-                // path is wasteful, never wrong (the read re-resolves to the overlay).
-                if me.overlay.lookup(&child).is_some() {
-                    return;
-                }
-                if let Ok(path) = me.materialize_path_speculative(&oid) {
-                    if let Ok(md) = std::fs::metadata(&path) {
-                        me.hydrate_bytes.fetch_add(md.len(), Ordering::Relaxed);
-                    }
-                }
-            });
+        eligible.truncate(HYDRATE_DIR_CAP);
+        if self.hydrate_bytes.load(Ordering::Relaxed) >= HYDRATE_BYTE_BUDGET {
+            return;
         }
+        // One batched `git fetch --stdin` for the whole set, *then* queue the
+        // per-file materializations. Fetching first matters: queued workers that
+        // ran concurrently with it would each fault their own blob (a process tree
+        // and a network round trip apiece), which is what made a first read of N
+        // files cost N round trips. Best-effort: on failure the workers below fall
+        // back to the lazy per-blob fetch exactly as before.
+        let weak = Arc::downgrade(self);
+        let dir = parent.clone();
+        self.hydrate_pool.spawn(move || {
+            let Some(me) = weak.upgrade() else { return };
+            let oids: Vec<ObjectId> = eligible.iter().map(|(_, o, _)| o.clone()).collect();
+            me.batch_subtree(&dir);
+            // Materialize everything the batch fetch delivered through ONE
+            // `cat-file --batch` process; whatever it could not deliver falls
+            // through to the per-blob workers below.
+            me.materialize_batch_speculative(&oids);
+            for (_, oid, child) in eligible {
+                if me.hydrate_bytes.load(Ordering::Relaxed) >= HYDRATE_BYTE_BUDGET {
+                    break;
+                }
+                if me.cache_dir.join(oid.to_hex()).exists() {
+                    continue; // the batch already published it
+                }
+                let weak = Arc::downgrade(&me);
+                me.hydrate_pool.spawn(move || {
+                    let Some(me) = weak.upgrade() else { return };
+                    // Re-check the budget at run time: the enqueue-time check lags the
+                    // in-flight faults, so this caps overshoot to the concurrent batch.
+                    if me.hydrate_bytes.load(Ordering::Relaxed) >= HYDRATE_BYTE_BUDGET {
+                        return;
+                    }
+                    // Re-check the overlay: the path may have been written while queued.
+                    // Harmless if missed — the cache is oid-keyed, so warming a stale
+                    // path is wasteful, never wrong (the read re-resolves to the overlay).
+                    if me.overlay.lookup(&child).is_some() {
+                        return;
+                    }
+                    if let Ok(path) = me.materialize_path_speculative(&oid) {
+                        if let Ok(md) = std::fs::metadata(&path) {
+                            me.hydrate_bytes.fetch_add(md.len(), Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /// Classify a directory entry for read-ahead: `None` skips it (binary/media/
@@ -1023,6 +1164,46 @@ impl Projection {
     /// on-demand `materialize_path` of the same oid via the shared per-oid lock.
     fn materialize_path_speculative(&self, oid: &ObjectId) -> Result<PathBuf> {
         self.materialize_path_inner(oid, &self.hydrate_warms)
+    }
+
+    /// Publish many blobs into the content cache using one `cat-file --batch`
+    /// process (see [`GitStore::read_blobs_batch`]). Best-effort and
+    /// speculative: counts toward `hydrate_warms` and `hydrate_bytes`, never fails.
+    fn materialize_batch_speculative(&self, oids: &[ObjectId]) {
+        let todo: Vec<ObjectId> = oids
+            .iter()
+            .filter(|o| !self.cache_dir.join(o.to_hex()).exists())
+            .cloned()
+            .collect();
+        let _ = self
+            .repo
+            .store()
+            .read_blobs_batch(&todo, |oid, size, reader| {
+                if size > HYDRATE_LARGE_BLOB {
+                    return Ok(()); // leave big blobs to the on-demand path
+                }
+                let final_path = self.cache_dir.join(oid.to_hex());
+                if final_path.exists() {
+                    return Ok(());
+                }
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = self
+                    .cache_dir
+                    .join(format!(".{}.{}.tmp", oid.to_hex(), seq));
+                let write = std::fs::File::create(&tmp)
+                    .and_then(|mut f| std::io::copy(reader, &mut f).map(|_| ()));
+                if write.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(());
+                }
+                if std::fs::rename(&tmp, &final_path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(());
+                }
+                self.hydrate_warms.fetch_add(1, Ordering::Relaxed);
+                self.hydrate_bytes.fetch_add(size, Ordering::Relaxed);
+                Ok(())
+            });
     }
 
     fn materialize_path_inner(&self, oid: &ObjectId, counter: &AtomicU64) -> Result<PathBuf> {
